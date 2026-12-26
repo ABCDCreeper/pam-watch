@@ -51,9 +51,8 @@ curl -fsSL https://raw.githubusercontent.com/ABCDCreeper/pam-watch/main/install.
 ```bash
 adb connect <手表IP>:<调试端口>
 adb install -r watch-app/app/build/outputs/apk/release/app-release.apk
-# 授予“显示在其他应用上层”权限，让亮屏/息屏时都能直接弹出全屏确认页（无需先点通知）
-adb shell appops set dev.pamwatch SYSTEM_ALERT_WINDOW allow
 ```
+> 无需任何额外 `adb shell appops` 授权：认证请求会以精简 `MessagingStyle` 通知弹出（预设快捷回复 `批准` / `拒绝`），**双指捏合**或点击「批准」即可直接签名放行，**外转手腕 / 划掉通知**立即拒绝。
 打开手表上的 **PAM Watch**：
 1. 点击 **「启动 BLE 服务」**，授予蓝牙与通知权限。
 2. 记住屏幕上显示的 **6 位配对指纹**。
