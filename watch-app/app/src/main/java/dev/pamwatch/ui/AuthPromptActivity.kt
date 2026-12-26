@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -13,9 +14,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -33,14 +32,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,11 +53,10 @@ import androidx.compose.ui.unit.dp
 import androidx.wear.compose.material3.AppScaffold
 import androidx.wear.compose.material3.Button
 import androidx.wear.compose.material3.ButtonDefaults
-import androidx.wear.compose.material3.CircularProgressIndicator
-import androidx.wear.compose.material3.FilledTonalButton
+import androidx.wear.compose.material3.EdgeButton
+import androidx.wear.compose.material3.EdgeButtonSize
 import androidx.wear.compose.material3.Icon
 import androidx.wear.compose.material3.MaterialTheme
-import androidx.wear.compose.material3.ProgressIndicatorDefaults
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.onehandedgesture.OneHandedGestureAction
 import androidx.wear.compose.material3.onehandedgesture.OneHandedGestureClickIndicator
@@ -65,7 +69,6 @@ import dev.pamwatch.protocol.AuthChallenge
 import dev.pamwatch.protocol.AuthProtocol
 import dev.pamwatch.ui.theme.PamIcons
 import dev.pamwatch.ui.theme.PamWatchTheme
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class AuthPromptActivity : ComponentActivity() {
@@ -211,22 +214,26 @@ private fun AuthPromptScreen(
     onDeny: () -> Unit,
     onTimeout: () -> Unit,
 ) {
-    val totalMs = (timeoutSecs * 1000L).toInt()
-    val progressAnim = remember { Animatable(1f) }
+    val totalMs = timeoutSecs * 1000L
+    // Read ONLY inside Canvas draw block -> 60fps smooth ring with 0 recompositions.
+    val progressState = remember { mutableFloatStateOf(1f) }
     var secondsLeft by remember { mutableLongStateOf(timeoutSecs) }
 
     LaunchedEffect(Unit) {
-        progressAnim.animateTo(
-            targetValue = 0f,
-            animationSpec = tween(durationMillis = totalMs, easing = LinearEasing),
-        )
-        onTimeout()
-    }
-
-    LaunchedEffect(Unit) {
-        while (secondsLeft > 0L) {
-            delay(1000L)
-            secondsLeft = (secondsLeft - 1L).coerceAtLeast(0L)
+        val startMs = SystemClock.elapsedRealtime()
+        while (true) {
+            withFrameNanos { }
+            val elapsedMs = SystemClock.elapsedRealtime() - startMs
+            val remainingMs = (totalMs - elapsedMs).coerceAtLeast(0L)
+            progressState.floatValue = remainingMs.toFloat() / totalMs.toFloat()
+            val wholeSecs = (remainingMs + 999L) / 1000L
+            if (wholeSecs != secondsLeft) {
+                secondsLeft = wholeSecs
+            }
+            if (remainingMs <= 0L) {
+                onTimeout()
+                break
+            }
         }
     }
 
@@ -251,71 +258,97 @@ private fun AuthPromptScreen(
     val scope = rememberCoroutineScope()
 
     val serviceLabel = displayServiceName(service)
+    val trackColor = Color(0xFF20252C)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black),
-        contentAlignment = Alignment.Center,
     ) {
-        CircularProgressIndicator(
-            progress = { progressAnim.value },
+        // Outer countdown ring (animator-scale independent, smooth 60fps draw-phase only).
+        Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(3.dp),
-            strokeWidth = 4.5.dp,
-            colors = ProgressIndicatorDefaults.colors(
-                indicatorColor = ringColor,
-                trackColor = Color(0xFF1D2228),
-            ),
-        )
-
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 22.dp, vertical = 20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween,
+                .padding(5.dp),
         ) {
-            // Top request badge
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.padding(top = 6.dp),
+            val strokePx = 5.dp.toPx()
+            val inset = strokePx / 2f
+            val arcSize = Size(size.width - strokePx, size.height - strokePx)
+            val topLeft = Offset(inset, inset)
+            val stroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+
+            drawArc(
+                color = trackColor,
+                startAngle = 0f,
+                sweepAngle = 360f,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = stroke,
+            )
+
+            val sweep = 360f * progressState.floatValue.coerceIn(0f, 1f)
+            if (sweep > 0.5f) {
+                drawArc(
+                    color = ringColor,
+                    startAngle = -90f,
+                    sweepAngle = sweep,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = stroke,
+                )
+            }
+        }
+
+        // Top compact service badge + user@host · countdown
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 24.dp, start = 34.dp, end = 34.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceContainer)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Icon(
-                        imageVector = PamIcons.ShieldLock,
-                        contentDescription = null,
-                        tint = ringColor,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = if (isLocalTest) "$serviceLabel · 测试" else serviceLabel,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Spacer(modifier = Modifier.height(4.dp))
+                Icon(
+                    imageVector = PamIcons.ShieldLock,
+                    contentDescription = null,
+                    tint = ringColor,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(modifier = Modifier.width(5.dp))
                 Text(
-                    text = "$user@$host · ${secondsLeft}s",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (secondsLeft <= 5L) ringColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = if (isLocalTest) "$serviceLabel · 测试" else serviceLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "$user@$host · ${secondsLeft}s",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (secondsLeft <= 5L) ringColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+        }
 
-            // Center primary action wrapped EXTERNALLY by OneHandedGestureClickIndicator
+        // Center primary Approve button across the widest equator, wrapped externally by gesture indicator.
+        Box(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+        ) {
             OneHandedGestureClickIndicator(
                 gestureConfiguration = approveGestureConfig,
                 state = approveIndicatorState,
@@ -361,41 +394,41 @@ private fun AuthPromptScreen(
                     }
                 }
             }
+        }
 
-            // Bottom deny button (also responds to Wrist Turn)
-            FilledTonalButton(
-                onClick = onDeny,
-                interactionSource = dismissInteractionSource,
-                modifier = Modifier
-                    .fillMaxWidth(0.72f)
-                    .height(38.dp)
-                    .oneHandedGesture(
-                        gestureConfiguration = dismissGestureConfig,
-                        onGestureLabel = "拒绝",
-                        interactionSource = dismissInteractionSource,
-                        onGesture = { onDeny() },
-                    ),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        // Bottom curved EdgeButton matching the circular bezel (never overflows).
+        EdgeButton(
+            onClick = onDeny,
+            interactionSource = dismissInteractionSource,
+            buttonSize = EdgeButtonSize.ExtraSmall,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 10.dp)
+                .oneHandedGesture(
+                    gestureConfiguration = dismissGestureConfig,
+                    onGestureLabel = "拒绝",
+                    interactionSource = dismissInteractionSource,
+                    onGesture = { onDeny() },
                 ),
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            ),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = PamIcons.Close,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = "拒绝",
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                }
+                Icon(
+                    imageVector = PamIcons.Close,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "拒绝",
+                    style = MaterialTheme.typography.labelLarge,
+                )
             }
         }
     }
