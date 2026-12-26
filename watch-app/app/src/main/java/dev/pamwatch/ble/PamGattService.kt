@@ -30,9 +30,8 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
-import androidx.core.app.NotificationCompat
-import androidx.core.app.Person
 import dev.pamwatch.crypto.WatchKeyManager
 import dev.pamwatch.crypto.WatchLockedException
 import dev.pamwatch.protocol.AuthChallenge
@@ -421,13 +420,24 @@ class PamGattService : Service() {
         timeoutRunnable = runnable
         mainHandler.postDelayed(runnable, challenge.timeoutSecs * 1000L)
 
-        // Wake briefly and post a CallStyle incoming-call notification so Wear OS maps Double Pinch
-        // directly to Approve (answerIntent) and Wrist Turn to Deny (declineIntent) with zero ADB.
+        // Always wake screen. With SYSTEM_ALERT_WINDOW ("Appear on top") granted, we can launch
+        // AuthPromptActivity directly even when the watch screen is already on (no notification tap).
+        // Otherwise fall back to a high-priority full-screen intent notification.
         wakeScreenBriefly()
         val promptIntent = AuthPromptActivity.createIntent(this, challenge).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
-        showPromptNotification(challenge, promptIntent)
+        if (Settings.canDrawOverlays(this)) {
+            runCatching { startActivity(promptIntent) }
+                .onFailure {
+                    Log.w(TAG, "Direct startActivity failed despite overlay permission: ${it.message}")
+                    showPromptNotification(challenge, promptIntent)
+                }
+        } else {
+            showPromptNotification(challenge, promptIntent)
+            runCatching { startActivity(promptIntent) }
+                .onFailure { Log.w(TAG, "Direct startActivity failed: ${it.message}") }
+        }
     }
 
     private fun handleUserApprove(challengeId: String) {
@@ -557,103 +567,23 @@ class PamGattService : Service() {
 
     private fun showPromptNotification(challenge: AuthChallenge, promptIntent: Intent) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        val reqCode = challenge.id.hashCode()
-
         val fullScreenPending = PendingIntent.getActivity(
             this,
-            reqCode,
+            challenge.id.hashCode(),
             promptIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-
-        val approveIntent = Intent(this, PamGattService::class.java).apply {
-            action = ACTION_APPROVE
-            putExtra(EXTRA_CHALLENGE_ID, challenge.id)
-        }
-        val approvePending = PendingIntent.getService(
-            this,
-            reqCode + 1,
-            approveIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        val denyIntent = Intent(this, PamGattService::class.java).apply {
-            action = ACTION_DENY
-            putExtra(EXTRA_CHALLENGE_ID, challenge.id)
-        }
-        val denyPending = PendingIntent.getService(
-            this,
-            reqCode + 2,
-            denyIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        val serviceLabel = displayServiceLabel(challenge.service)
-        val caller = Person.Builder()
-            .setName("$serviceLabel · ${challenge.host}")
-            .setImportant(true)
+        val notif = Notification.Builder(this, CHANNEL_PROMPT)
+            .setContentTitle("认证请求: ${challenge.service}")
+            .setContentText("${challenge.user}@${challenge.host}")
+            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setContentIntent(fullScreenPending)
+            .setFullScreenIntent(fullScreenPending, true)
+            .setTimeoutAfter(challenge.timeoutSecs * 1000L)
+            .setAutoCancel(true)
             .build()
-
-        val callNotif = runCatching {
-            val callStyle = NotificationCompat.CallStyle.forIncomingCall(
-                caller,
-                denyPending,
-                approvePending,
-            )
-            NotificationCompat.Builder(this, CHANNEL_PROMPT)
-                .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-                .setContentTitle(serviceLabel)
-                .setContentText("${challenge.user}@${challenge.host}")
-                .setStyle(callStyle)
-                .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setContentIntent(fullScreenPending)
-                .setFullScreenIntent(fullScreenPending, true)
-                .setDeleteIntent(denyPending)
-                .setTimeoutAfter(challenge.timeoutSecs * 1000L)
-                .setAutoCancel(true)
-                .build()
-        }
-
-        val posted = callNotif.mapCatching { notif ->
-            nm.notify(PROMPT_NOTIFICATION_ID, notif)
-        }
-        if (posted.isFailure) {
-            Log.w(TAG, "CallStyle rejected, falling back to plain actions: ${posted.exceptionOrNull()?.message}")
-            val approveAction = NotificationCompat.Action.Builder(
-                android.R.drawable.checkbox_on_background,
-                CHOICE_APPROVE,
-                approvePending,
-            ).setShowsUserInterface(false).build()
-            val denyAction = NotificationCompat.Action.Builder(
-                android.R.drawable.ic_menu_close_clear_cancel,
-                CHOICE_DENY,
-                denyPending,
-            ).setShowsUserInterface(false).build()
-            val fallback = NotificationCompat.Builder(this, CHANNEL_PROMPT)
-                .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-                .setContentTitle(serviceLabel)
-                .setContentText("${challenge.user}@${challenge.host}")
-                .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setContentIntent(fullScreenPending)
-                .setFullScreenIntent(fullScreenPending, true)
-                .setDeleteIntent(denyPending)
-                .addAction(approveAction)
-                .addAction(denyAction)
-                .setTimeoutAfter(challenge.timeoutSecs * 1000L)
-                .setAutoCancel(true)
-                .build()
-            nm.notify(PROMPT_NOTIFICATION_ID, fallback)
-        }
-    }
-
-    private fun displayServiceLabel(service: String): String = when (service) {
-        "gdm-password" -> "锁屏解锁"
-        "polkit-1" -> "系统授权"
-        else -> service
+        nm.notify(PROMPT_NOTIFICATION_ID, notif)
     }
 
     private fun dismissPromptNotification() {
@@ -674,8 +604,6 @@ class PamGattService : Service() {
         const val ACTION_APPROVE = "dev.pamwatch.ACTION_APPROVE"
         const val ACTION_DENY = "dev.pamwatch.ACTION_DENY"
         const val EXTRA_CHALLENGE_ID = "extra_challenge_id"
-        private const val CHOICE_APPROVE = "批准"
-        private const val CHOICE_DENY = "拒绝"
 
         @Volatile
         private var instance: PamGattService? = null
