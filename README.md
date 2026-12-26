@@ -12,6 +12,26 @@
   - **点一下拒绝** 或 **外转手腕（Wrist Turn）**（`OneHandedGestureAction.Dismiss`）拒绝。
 - **快速失败与安全回退**：BLE 连接超时 **3 秒**，确认超时 **15 秒**；PAM 均配置为 `sufficient`，手表不在身边、未解锁、拒绝或超时都会立刻回退到密码验证。
 
+## 一键安装（Arch Linux）
+
+交互式安装并自由选择要接入的 PAM 作用域（`sudo`、`polkit-1`、`gdm-password` 等，均使用 `sufficient` 并自动备份原文件）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ABCDCreeper/pam-watch/main/install.sh | bash
+```
+
+非交互指定作用域 / 卸载回滚：
+
+```bash
+# 指定作用域
+curl -fsSL https://raw.githubusercontent.com/ABCDCreeper/pam-watch/main/install.sh | bash -s -- --scopes sudo,polkit-1,gdm-password
+
+# 一键卸载并移除 /etc/pam.d/* 中的 pam_watch.so
+curl -fsSL https://raw.githubusercontent.com/ABCDCreeper/pam-watch/main/install.sh | bash -s -- --uninstall
+```
+
+手表端 Release APK 可直接从 [GitHub Releases](https://github.com/ABCDCreeper/pam-watch/releases/latest) 下载并通过 `adb install -r` 安装。
+
 ## 目录结构
 - `docs/superpowers/specs/2026-12-26-pam-watch-design.md`：设计规范与 BLE 线协议。
 - `linux/`：Arch Linux 端 Rust 工作区
