@@ -306,7 +306,7 @@ private fun AuthPromptScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 24.dp, start = 34.dp, end = 34.dp),
+                .padding(top = 28.dp, start = 34.dp, end = 34.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -347,7 +347,7 @@ private fun AuthPromptScreen(
             modifier = Modifier
                 .align(Alignment.Center)
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp),
+                .padding(top = 24.dp, start = 20.dp, end = 20.dp),
         ) {
             OneHandedGestureClickIndicator(
                 gestureConfiguration = approveGestureConfig,
@@ -403,7 +403,7 @@ private fun AuthPromptScreen(
             buttonSize = EdgeButtonSize.ExtraSmall,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 10.dp)
+                .padding(bottom = 14.dp)
                 .oneHandedGesture(
                     gestureConfiguration = dismissGestureConfig,
                     onGestureLabel = "拒绝",
