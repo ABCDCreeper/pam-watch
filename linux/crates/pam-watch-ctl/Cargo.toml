@@ -1,0 +1,17 @@
+[package]
+name = "pam-watch-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bluer = { version = "0.17", features = ["bluetoothd"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+pam-watch-proto = { path = "../pam-watch-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"

@@ -1,0 +1,15 @@
+[Unit]
+Description=pam-watch BLE authentication daemon for Wear OS
+After=bluetooth.target
+Requires=bluetooth.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pam-watchd
+RuntimeDirectory=pam-watch
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

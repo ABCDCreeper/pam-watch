@@ -1,0 +1,17 @@
+# Rust
+linux/target/
+
+# Android / Gradle
+watch-app/.gradle/
+watch-app/build/
+watch-app/app/build/
+watch-app/local.properties
+watch-app/*.iml
+watch-app/.idea/
+*.keystore
+*.jks
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
