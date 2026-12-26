@@ -1,6 +1,6 @@
 use libc::{c_char, c_int, c_void};
 use pam_watch_proto::{DaemonReply, DaemonRequest, DEFAULT_SOCKET_PATH};
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::panic;
@@ -9,12 +9,40 @@ use std::time::Duration;
 
 const PAM_SUCCESS: c_int = 0;
 const PAM_SERVICE: c_int = 1;
+const PAM_CONV: c_int = 5;
+const PAM_ERROR_MSG: c_int = 3;
+const PAM_TEXT_INFO: c_int = 4;
 const PAM_AUTH_ERR: c_int = 7;
 const PAM_AUTHINFO_UNAVAIL: c_int = 9;
 
 #[repr(C)]
 pub struct PamHandle {
     _private: [u8; 0],
+}
+
+#[repr(C)]
+struct PamMessage {
+    msg_style: c_int,
+    msg: *const c_char,
+}
+
+#[repr(C)]
+struct PamResponse {
+    resp: *mut c_char,
+    resp_retcode: c_int,
+}
+
+#[repr(C)]
+struct PamConv {
+    conv: Option<
+        unsafe extern "C" fn(
+            num_msg: c_int,
+            msg: *mut *const PamMessage,
+            resp: *mut *mut PamResponse,
+            appdata_ptr: *mut c_void,
+        ) -> c_int,
+    >,
+    appdata_ptr: *mut c_void,
 }
 
 #[link(name = "pam")]
@@ -41,6 +69,38 @@ fn cstr_to_string(ptr: *const c_char) -> Option<String> {
         .map(|s| s.to_owned())
 }
 
+fn pam_send_msg(pamh: *mut PamHandle, style: c_int, text: &str) {
+    let Ok(c_text) = CString::new(text) else {
+        return;
+    };
+    let mut conv_ptr: *const c_void = ptr::null();
+    if unsafe { pam_get_item(pamh, PAM_CONV, &mut conv_ptr) } != PAM_SUCCESS || conv_ptr.is_null() {
+        return;
+    }
+    let conv = unsafe { &*(conv_ptr as *const PamConv) };
+    let Some(conv_fn) = conv.conv else {
+        return;
+    };
+
+    let msg = PamMessage {
+        msg_style: style,
+        msg: c_text.as_ptr(),
+    };
+    let mut msg_ptr: *const PamMessage = &msg;
+    let mut resp_ptr: *mut PamResponse = ptr::null_mut();
+
+    let _ = unsafe { conv_fn(1, &mut msg_ptr, &mut resp_ptr, conv.appdata_ptr) };
+
+    if !resp_ptr.is_null() {
+        unsafe {
+            if !(*resp_ptr).resp.is_null() {
+                libc::free((*resp_ptr).resp as *mut c_void);
+            }
+            libc::free(resp_ptr as *mut c_void);
+        }
+    }
+}
+
 fn get_hostname() -> String {
     let mut buf = [0u8; 256];
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut c_char, buf.len()) };
@@ -55,7 +115,7 @@ fn get_hostname() -> String {
     "archlinux".to_owned()
 }
 
-fn map_reply(reply: DaemonReply) -> c_int {
+fn map_reply(reply: &DaemonReply) -> c_int {
     match reply {
         DaemonReply::Approved => PAM_SUCCESS,
         DaemonReply::Denied | DaemonReply::Locked => PAM_AUTH_ERR,
@@ -103,6 +163,13 @@ fn authenticate_inner(pamh: *mut PamHandle) -> c_int {
         return PAM_AUTHINFO_UNAVAIL;
     };
     bytes.push(b'\n');
+
+    pam_send_msg(
+        pamh,
+        PAM_TEXT_INFO,
+        "Waiting for Pixel Watch confirmation (tap or double-pinch)...",
+    );
+
     if stream.write_all(&bytes).is_err() || stream.flush().is_err() {
         return PAM_AUTHINFO_UNAVAIL;
     }
@@ -113,7 +180,23 @@ fn authenticate_inner(pamh: *mut PamHandle) -> c_int {
     }
 
     match serde_json::from_str::<DaemonReply>(&line) {
-        Ok(reply) => map_reply(reply),
+        Ok(reply) => {
+            match &reply {
+                DaemonReply::Locked => pam_send_msg(
+                    pamh,
+                    PAM_ERROR_MSG,
+                    "Pixel Watch is locked; unlock watch or enter password.",
+                ),
+                DaemonReply::Denied => {
+                    pam_send_msg(pamh, PAM_ERROR_MSG, "Pixel Watch request denied.")
+                }
+                DaemonReply::Timeout => {
+                    pam_send_msg(pamh, PAM_ERROR_MSG, "Pixel Watch confirmation timed out.")
+                }
+                _ => {}
+            }
+            map_reply(&reply)
+        }
         Err(_) => PAM_AUTHINFO_UNAVAIL,
     }
 }
@@ -144,12 +227,12 @@ mod tests {
 
     #[test]
     fn maps_daemon_replies_to_pam_codes() {
-        assert_eq!(map_reply(DaemonReply::Approved), PAM_SUCCESS);
-        assert_eq!(map_reply(DaemonReply::Denied), PAM_AUTH_ERR);
-        assert_eq!(map_reply(DaemonReply::Locked), PAM_AUTH_ERR);
-        assert_eq!(map_reply(DaemonReply::Timeout), PAM_AUTHINFO_UNAVAIL);
+        assert_eq!(map_reply(&DaemonReply::Approved), PAM_SUCCESS);
+        assert_eq!(map_reply(&DaemonReply::Denied), PAM_AUTH_ERR);
+        assert_eq!(map_reply(&DaemonReply::Locked), PAM_AUTH_ERR);
+        assert_eq!(map_reply(&DaemonReply::Timeout), PAM_AUTHINFO_UNAVAIL);
         assert_eq!(
-            map_reply(DaemonReply::Unavailable {
+            map_reply(&DaemonReply::Unavailable {
                 reason: "offline".to_string()
             }),
             PAM_AUTHINFO_UNAVAIL

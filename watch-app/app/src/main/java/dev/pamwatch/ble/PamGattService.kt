@@ -30,6 +30,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
 import dev.pamwatch.crypto.WatchKeyManager
 import dev.pamwatch.crypto.WatchLockedException
@@ -419,15 +420,24 @@ class PamGattService : Service() {
         timeoutRunnable = runnable
         mainHandler.postDelayed(runnable, challenge.timeoutSecs * 1000L)
 
-        // Always wake screen and post a high-priority full-screen intent notification so Android 14-17
-        // BAL restrictions never silently drop the prompt.
+        // Always wake screen. With SYSTEM_ALERT_WINDOW ("Appear on top") granted, we can launch
+        // AuthPromptActivity directly even when the watch screen is already on (no notification tap).
+        // Otherwise fall back to a high-priority full-screen intent notification.
         wakeScreenBriefly()
         val promptIntent = AuthPromptActivity.createIntent(this, challenge).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
-        showPromptNotification(challenge, promptIntent)
-        runCatching { startActivity(promptIntent) }
-            .onFailure { Log.w(TAG, "Direct startActivity failed: ${it.message}") }
+        if (Settings.canDrawOverlays(this)) {
+            runCatching { startActivity(promptIntent) }
+                .onFailure {
+                    Log.w(TAG, "Direct startActivity failed despite overlay permission: ${it.message}")
+                    showPromptNotification(challenge, promptIntent)
+                }
+        } else {
+            showPromptNotification(challenge, promptIntent)
+            runCatching { startActivity(promptIntent) }
+                .onFailure { Log.w(TAG, "Direct startActivity failed: ${it.message}") }
+        }
     }
 
     private fun handleUserApprove(challengeId: String) {

@@ -92,6 +92,7 @@ private fun MainScreen() {
     val statusText by PamGattService.lastStatus.collectAsState()
     var fingerprint by remember { mutableStateOf("------") }
     var canFullScreen by remember { mutableStateOf(checkFullScreenIntent(context)) }
+    var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
 
     val requiredPermissions = remember {
         buildList {
@@ -121,6 +122,7 @@ private fun MainScreen() {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 canFullScreen = checkFullScreenIntent(context)
+                canDrawOverlays = Settings.canDrawOverlays(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -278,6 +280,37 @@ private fun MainScreen() {
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary,
                                 textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+
+                if (!canDrawOverlays) {
+                    item {
+                        FilledTonalButton(
+                            onClick = {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}"),
+                                )
+                                runCatching { context.startActivity(intent) }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                            ),
+                            icon = {
+                                Icon(
+                                    imageVector = PamIcons.Warning,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                        ) {
+                            Text(
+                                text = "允许直接弹出确认页",
+                                style = MaterialTheme.typography.labelMedium,
                             )
                         }
                     }
