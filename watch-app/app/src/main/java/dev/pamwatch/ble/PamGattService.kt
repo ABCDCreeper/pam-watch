@@ -32,8 +32,6 @@ import android.os.ParcelUuid
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import androidx.core.app.Person
-import androidx.core.app.RemoteInput
 import dev.pamwatch.crypto.WatchKeyManager
 import dev.pamwatch.crypto.WatchLockedException
 import dev.pamwatch.protocol.AuthChallenge
@@ -105,20 +103,6 @@ class PamGattService : Service() {
             ACTION_DENY -> {
                 val id = intent.getStringExtra(EXTRA_CHALLENGE_ID)
                 if (id != null) handleUserDeny(id)
-            }
-            ACTION_NOTIFICATION_REPLY -> {
-                val id = intent.getStringExtra(EXTRA_CHALLENGE_ID)
-                val reply = RemoteInput.getResultsFromIntent(intent)
-                    ?.getCharSequence(KEY_REPLY_TEXT)
-                    ?.toString()
-                    ?.trim()
-                if (id != null) {
-                    if (reply == CHOICE_DENY) {
-                        handleUserDeny(id)
-                    } else if (reply == CHOICE_APPROVE) {
-                        handleUserApprove(id)
-                    }
-                }
             }
         }
         return START_STICKY
@@ -436,9 +420,8 @@ class PamGattService : Service() {
         timeoutRunnable = runnable
         mainHandler.postDelayed(runnable, challenge.timeoutSecs * 1000L)
 
-        // Wake briefly and post a high-priority MessagingStyle notification with preset RemoteInput
-        // choices ("批准" / "拒绝") so Wear OS Double Pinch approves directly and Wrist Turn denies
-        // via deleteIntent — zero ADB appops permissions required.
+        // Wake briefly and post a high-priority notification with direct 1-step Approve/Deny
+        // actions (no RemoteInput picker, no secondary confirmation) and deleteIntent on dismiss.
         wakeScreenBriefly()
         val promptIntent = AuthPromptActivity.createIntent(this, challenge).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -582,32 +565,16 @@ class PamGattService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val replyIntent = Intent(this, PamGattService::class.java).apply {
-            action = ACTION_NOTIFICATION_REPLY
+        val approveIntent = Intent(this, PamGattService::class.java).apply {
+            action = ACTION_APPROVE
             putExtra(EXTRA_CHALLENGE_ID, challenge.id)
         }
-        val replyPending = PendingIntent.getService(
+        val approvePending = PendingIntent.getService(
             this,
             reqCode + 1,
-            replyIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+            approveIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-
-        val remoteInput = RemoteInput.Builder(KEY_REPLY_TEXT)
-            .setLabel(CHOICE_APPROVE)
-            .setChoices(arrayOf(CHOICE_APPROVE, CHOICE_DENY))
-            .setAllowFreeFormInput(false)
-            .build()
-
-        val replyAction = NotificationCompat.Action.Builder(
-            android.R.drawable.checkbox_on_background,
-            CHOICE_APPROVE,
-            replyPending,
-        )
-            .addRemoteInput(remoteInput)
-            .setShowsUserInterface(false)
-            .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
-            .build()
 
         val denyIntent = Intent(this, PamGattService::class.java).apply {
             action = ACTION_DENY
@@ -620,29 +587,39 @@ class PamGattService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val sender = Person.Builder()
-            .setName("PAM Watch")
+        val approveAction = NotificationCompat.Action.Builder(
+            android.R.drawable.checkbox_on_background,
+            CHOICE_APPROVE,
+            approvePending,
+        )
+            .setShowsUserInterface(false)
             .build()
-        val shortText = "${displayServiceLabel(challenge.service)} · ${challenge.user}@${challenge.host}"
-        val style = NotificationCompat.MessagingStyle(sender)
-            .addMessage(shortText, System.currentTimeMillis(), sender)
+
+        val denyAction = NotificationCompat.Action.Builder(
+            android.R.drawable.ic_menu_close_clear_cancel,
+            CHOICE_DENY,
+            denyPending,
+        )
+            .setShowsUserInterface(false)
+            .build()
 
         val wearableExtender = NotificationCompat.WearableExtender()
-            .addAction(replyAction)
+            .addAction(approveAction)
+            .addAction(denyAction)
             .setHintContentIntentLaunchesActivity(true)
 
         val notif = NotificationCompat.Builder(this, CHANNEL_PROMPT)
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
             .setContentTitle(displayServiceLabel(challenge.service))
             .setContentText("${challenge.user}@${challenge.host}")
-            .setStyle(style)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(fullScreenPending)
             .setFullScreenIntent(fullScreenPending, true)
             .setDeleteIntent(denyPending)
-            .addAction(replyAction)
+            .addAction(approveAction)
+            .addAction(denyAction)
             .extend(wearableExtender)
             .setTimeoutAfter(challenge.timeoutSecs * 1000L)
             .setAutoCancel(true)
@@ -673,9 +650,7 @@ class PamGattService : Service() {
         const val ACTION_STOP = "dev.pamwatch.ACTION_STOP"
         const val ACTION_APPROVE = "dev.pamwatch.ACTION_APPROVE"
         const val ACTION_DENY = "dev.pamwatch.ACTION_DENY"
-        const val ACTION_NOTIFICATION_REPLY = "dev.pamwatch.ACTION_NOTIFICATION_REPLY"
         const val EXTRA_CHALLENGE_ID = "extra_challenge_id"
-        private const val KEY_REPLY_TEXT = "pam_watch_reply"
         private const val CHOICE_APPROVE = "批准"
         private const val CHOICE_DENY = "拒绝"
 
