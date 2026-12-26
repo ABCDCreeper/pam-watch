@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use bluer::{AdapterEvent, Session};
+use bluer::{AdapterEvent, DiscoveryFilter, DiscoveryTransport, Session};
 use clap::{Parser, Subcommand};
 use futures::{pin_mut, StreamExt};
 use pam_watch_proto::{
@@ -99,34 +99,82 @@ async fn cmd_pair(config_dir: PathBuf, user: String, scan_secs: u64) -> Result<(
     adapter.set_powered(true).await?;
 
     println!("正在扫描运行 pam-watch 的手表（最长 {scan_secs} 秒）...");
-    let discover = adapter.discover_devices().await?;
-    pin_mut!(discover);
 
-    let deadline = Instant::now() + Duration::from_secs(scan_secs);
     let mut found = None;
 
-    while Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Ok(Some(evt)) = timeout(remaining, discover.next()).await else {
-            break;
-        };
-        if let AdapterEvent::DeviceAdded(addr) = evt {
+    // First check devices already cached by BlueZ.
+    if let Ok(addrs) = adapter.device_addresses().await {
+        for addr in addrs {
             let Ok(device) = adapter.device(addr) else {
                 continue;
             };
             let uuids = device.uuids().await.ok().flatten().unwrap_or_default();
-            if !uuids.contains(&SERVICE_UUID) {
-                continue;
+            if uuids.contains(&SERVICE_UUID) {
+                let name = device
+                    .name()
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "Unknown Watch".to_string());
+                println!("发现已缓存手表: {name} ({addr})");
+                found = Some((addr, device));
+                break;
             }
-            let name = device
-                .name()
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "Unknown Watch".to_string());
-            println!("发现手表: {name} ({addr})");
-            found = Some((addr, device));
-            break;
+        }
+    }
+
+    if found.is_none() {
+        let filter = DiscoveryFilter {
+            transport: DiscoveryTransport::Le,
+            duplicate_data: true,
+            ..Default::default()
+        };
+        let _ = adapter.set_discovery_filter(filter).await;
+
+        let discover = adapter.discover_devices().await?;
+        pin_mut!(discover);
+
+        let deadline = Instant::now() + Duration::from_secs(scan_secs);
+
+        while Instant::now() < deadline && found.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let evt = timeout(remaining.min(Duration::from_millis(500)), discover.next()).await;
+            if let Ok(Some(AdapterEvent::DeviceAdded(addr))) = evt {
+                if let Ok(device) = adapter.device(addr) {
+                    let uuids = device.uuids().await.ok().flatten().unwrap_or_default();
+                    if uuids.contains(&SERVICE_UUID) {
+                        let name = device
+                            .name()
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| "Unknown Watch".to_string());
+                        println!("发现手表: {name} ({addr})");
+                        found = Some((addr, device));
+                        break;
+                    }
+                }
+            }
+            // Also re-check cached devices whose UUIDs arrive asynchronously.
+            if let Ok(addrs) = adapter.device_addresses().await {
+                for addr in addrs {
+                    let Ok(device) = adapter.device(addr) else {
+                        continue;
+                    };
+                    let uuids = device.uuids().await.ok().flatten().unwrap_or_default();
+                    if uuids.contains(&SERVICE_UUID) {
+                        let name = device
+                            .name()
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| "Unknown Watch".to_string());
+                        println!("发现手表: {name} ({addr})");
+                        found = Some((addr, device));
+                        break;
+                    }
+                }
+            }
         }
     }
 

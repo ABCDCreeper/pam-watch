@@ -104,6 +104,7 @@ async fn handle_auth(config_dir: &Path, user: String, service: String, host: Str
 
     let response = match ble::request_watch_approval(
         &cfg.device_address,
+        &cfg.fingerprint,
         &challenge,
         cfg.ble_connect_timeout_ms,
         cfg.confirm_timeout_secs,

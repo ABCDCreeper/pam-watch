@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const DEFAULT_CONFIRM_TIMEOUT_SECS: u64 = 15;
-pub const DEFAULT_BLE_CONNECT_TIMEOUT_MS: u64 = 3000;
+pub const DEFAULT_BLE_CONNECT_TIMEOUT_MS: u64 = 5000;
 pub const MAX_TIMESTAMP_SKEW_SECS: i64 = 30;
 
 pub const SERVICE_UUID: Uuid = uuid::uuid!("7a4b9c10-3e2d-4f8a-9b1c-5d6e7f8a9b01");

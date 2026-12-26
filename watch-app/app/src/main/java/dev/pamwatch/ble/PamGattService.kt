@@ -55,11 +55,14 @@ class PamGattService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val subscribedDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val writeBuffers = ConcurrentHashMap<String, ByteArrayOutputStream>()
+    private val deviceMtus = ConcurrentHashMap<String, Int>()
 
     @Volatile
     private var activeChallenge: AuthChallenge? = null
     @Volatile
     private var activeDevice: BluetoothDevice? = null
+    @Volatile
+    private var isAdvertising = false
     private var timeoutRunnable: Runnable? = null
 
     override fun onCreate() {
@@ -81,7 +84,7 @@ class PamGattService : Service() {
         runCatching { WatchKeyManager.ensureKeyPair() }
             .onFailure { Log.w(TAG, "Keypair init deferred: ${it.message}") }
 
-        startGattAndAdvertising()
+        startGattServer()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -104,12 +107,14 @@ class PamGattService : Service() {
 
     override fun onDestroy() {
         cancelTimeout()
-        runCatching { advertiser?.stopAdvertising(advertiseCallback) }
+        dismissPromptNotification()
+        stopAdvertisingSafe()
         runCatching { gattServer?.close() }
         advertiser = null
         gattServer = null
         subscribedDevices.clear()
         writeBuffers.clear()
+        deviceMtus.clear()
         _isRunning.value = false
         _lastStatus.value = "已停止"
         instance = null
@@ -118,7 +123,7 @@ class PamGattService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startGattAndAdvertising() {
+    private fun startGattServer() {
         val manager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         bluetoothManager = manager
         val adapter: BluetoothAdapter? = manager?.adapter
@@ -135,6 +140,7 @@ class PamGattService : Service() {
             return
         }
         gattServer = server
+        advertiser = adapter.bluetoothLeAdvertiser
 
         val service = BluetoothGattService(
             AuthProtocol.SERVICE_UUID,
@@ -171,52 +177,123 @@ class PamGattService : Service() {
         service.addCharacteristic(challengeChar)
         service.addCharacteristic(respChar)
 
-        server.addService(service)
+        val added = server.addService(service)
+        if (!added) {
+            _lastStatus.value = "GATT 服务注册失败"
+            Log.e(TAG, "addService returned false")
+            return
+        }
+        _isRunning.value = true
+        _lastStatus.value = "正在启动广播..."
+    }
 
-        advertiser = adapter.bluetoothLeAdvertiser
-        if (advertiser == null) {
+    private fun startAdvertising() {
+        val adv = advertiser ?: bluetoothManager?.adapter?.bluetoothLeAdvertiser
+        if (adv == null) {
             _lastStatus.value = "设备不支持 BLE 广播"
             return
         }
+        advertiser = adv
+        if (isAdvertising) {
+            stopAdvertisingSafe()
+        }
 
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
             .setConnectable(true)
+            .setTimeout(0)
             .build()
 
+        // Primary packet carries only SERVICE_UUID so it stays well within 31 bytes.
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(AuthProtocol.SERVICE_UUID))
             .build()
 
-        advertiser?.startAdvertising(settings, data, advertiseCallback)
-        _isRunning.value = true
-        _lastStatus.value = "BLE 广播中"
+        // Scan response carries the 6-digit ASCII fingerprint under manufacturer ID 0xFFFF
+        // so Linux can identify this watch even after BLE RPA MAC rotation.
+        val fpBytes = runCatching {
+            WatchKeyManager.getFingerprint().toByteArray(Charsets.US_ASCII)
+        }.getOrNull()
+        val scanResponse = if (fpBytes != null && fpBytes.size == 6) {
+            AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .addManufacturerData(MANUFACTURER_ID_PAM_WATCH, fpBytes)
+                .build()
+        } else {
+            null
+        }
+
+        runCatching {
+            if (scanResponse != null) {
+                adv.startAdvertising(settings, data, scanResponse, advertiseCallback)
+            } else {
+                adv.startAdvertising(settings, data, advertiseCallback)
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "startAdvertising exception: ${err.message}")
+            _lastStatus.value = "广播异常"
+        }
+    }
+
+    private fun stopAdvertisingSafe() {
+        if (isAdvertising) {
+            runCatching { advertiser?.stopAdvertising(advertiseCallback) }
+            isAdvertising = false
+        }
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+            isAdvertising = true
             _isRunning.value = true
-            _lastStatus.value = "BLE 广播中"
+            _lastStatus.value = "等待电脑连接"
+            Log.i(TAG, "BLE advertising active (BALANCED/HIGH)")
         }
 
         override fun onStartFailure(errorCode: Int) {
+            isAdvertising = false
             _lastStatus.value = "广播失败 ($errorCode)"
             Log.e(TAG, "BLE advertise failed: $errorCode")
         }
     }
 
     private val gattCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            if (status == BluetoothGatt.GATT_SUCCESS && service?.uuid == AuthProtocol.SERVICE_UUID) {
+                Log.i(TAG, "GATT service added; starting BLE advertising")
+                mainHandler.post { startAdvertising() }
+            } else {
+                Log.e(TAG, "onServiceAdded failed: status=$status")
+                _lastStatus.value = "GATT 注册失败 ($status)"
+            }
+        }
+
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            deviceMtus[device.address] = mtu.coerceAtLeast(DEFAULT_MTU)
+            Log.i(TAG, "MTU changed for ${device.address}: $mtu")
+        }
+
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+            Log.i(TAG, "Connection state ${device.address}: status=$status newState=$newState")
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                deviceMtus.putIfAbsent(device.address, DEFAULT_MTU)
+                _lastStatus.value = "电脑已连接"
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 subscribedDevices.remove(device.address)
                 writeBuffers.remove(device.address)
+                deviceMtus.remove(device.address)
                 if (activeDevice?.address == device.address) {
                     activeChallenge = null
                     activeDevice = null
                     cancelTimeout()
+                    dismissPromptNotification()
                 }
+                // Restart advertising immediately so the next request connects fast even after disconnect/RPA rotation.
+                mainHandler.postDelayed({
+                    if (gattServer != null) startAdvertising()
+                }, 200L)
             }
         }
 
@@ -279,6 +356,9 @@ class PamGattService : Service() {
 
             if (preparedWrite) {
                 val buf = writeBuffers.getOrPut(device.address) { ByteArrayOutputStream() }
+                if (offset == 0) {
+                    buf.reset()
+                }
                 if (buf.size() + value.size <= 4096) {
                     buf.write(value)
                 }
@@ -306,7 +386,7 @@ class PamGattService : Service() {
     private fun onChallengeReceived(device: BluetoothDevice, bytes: ByteArray) {
         val challenge = AuthProtocol.parseChallenge(bytes)
         if (challenge == null) {
-            Log.w(TAG, "Malformed challenge received")
+            Log.w(TAG, "Malformed challenge received (${bytes.size} bytes)")
             return
         }
 
@@ -329,6 +409,7 @@ class PamGattService : Service() {
             if (current != null && current.id == challenge.id && currentDev != null) {
                 activeChallenge = null
                 activeDevice = null
+                dismissPromptNotification()
                 sendResponse(currentDev, AuthResponse(id = challenge.id, status = "timeout"))
                 _lastStatus.value = "上次请求超时"
             }
@@ -336,15 +417,15 @@ class PamGattService : Service() {
         timeoutRunnable = runnable
         mainHandler.postDelayed(runnable, challenge.timeoutSecs * 1000L)
 
+        // Always wake screen and post a high-priority full-screen intent notification so Android 14-17
+        // BAL restrictions never silently drop the prompt.
         wakeScreenBriefly()
         val promptIntent = AuthPromptActivity.createIntent(this, challenge).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
+        showPromptNotification(challenge, promptIntent)
         runCatching { startActivity(promptIntent) }
-            .onFailure {
-                Log.w(TAG, "Direct startActivity blocked; falling back to full-screen notification: ${it.message}")
-                showPromptNotification(challenge, promptIntent)
-            }
+            .onFailure { Log.w(TAG, "Direct startActivity failed: ${it.message}") }
     }
 
     private fun handleUserApprove(challengeId: String) {
@@ -352,6 +433,7 @@ class PamGattService : Service() {
         val device = activeDevice ?: return
         if (challenge.id != challengeId) return
         cancelTimeout()
+        dismissPromptNotification()
         activeChallenge = null
         activeDevice = null
 
@@ -379,6 +461,7 @@ class PamGattService : Service() {
         val device = activeDevice ?: return
         if (challenge.id != challengeId) return
         cancelTimeout()
+        dismissPromptNotification()
         activeChallenge = null
         activeDevice = null
         sendResponse(device, AuthResponse(id = challenge.id, status = "denied"))
@@ -388,15 +471,33 @@ class PamGattService : Service() {
     private fun sendResponse(device: BluetoothDevice, response: AuthResponse) {
         val ch = responseChar ?: return
         val server = gattServer ?: return
-        val payload = AuthProtocol.encodeResponse(response)
+        val framed = AuthProtocol.encodeResponse(response) + "\n".toByteArray(Charsets.UTF_8)
         val target = subscribedDevices[device.address] ?: device
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            server.notifyCharacteristicChanged(target, ch, false, payload)
-        } else {
-            @Suppress("DEPRECATION")
-            ch.value = payload
-            @Suppress("DEPRECATION")
-            server.notifyCharacteristicChanged(target, ch, false)
+        val mtu = deviceMtus[target.address] ?: DEFAULT_MTU
+        val maxChunk = (mtu - 3).coerceAtLeast(20)
+
+        var offset = 0
+        var delayMs = 0L
+        while (offset < framed.size) {
+            val end = (offset + maxChunk).coerceAtMost(framed.size)
+            val chunk = framed.copyOfRange(offset, end)
+            val send = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    server.notifyCharacteristicChanged(target, ch, false, chunk)
+                } else {
+                    @Suppress("DEPRECATION")
+                    ch.value = chunk
+                    @Suppress("DEPRECATION")
+                    server.notifyCharacteristicChanged(target, ch, false)
+                }
+            }
+            if (delayMs == 0L) {
+                send()
+            } else {
+                mainHandler.postDelayed({ runCatching { send() } }, delayMs)
+            }
+            offset = end
+            delayMs += 30L
         }
     }
 
@@ -429,7 +530,10 @@ class PamGattService : Service() {
                 CHANNEL_PROMPT,
                 "PAM 认证请求",
                 NotificationManager.IMPORTANCE_HIGH,
-            ),
+            ).apply {
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            },
         )
     }
 
@@ -458,15 +562,21 @@ class PamGattService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notif = Notification.Builder(this, CHANNEL_PROMPT)
-            .setContentTitle("验证请求: ${challenge.service}")
+            .setContentTitle("认证请求: ${challenge.service}")
             .setContentText("${challenge.user}@${challenge.host}")
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
             .setCategory(Notification.CATEGORY_CALL)
+            .setContentIntent(fullScreenPending)
             .setFullScreenIntent(fullScreenPending, true)
             .setTimeoutAfter(challenge.timeoutSecs * 1000L)
             .setAutoCancel(true)
             .build()
         nm.notify(PROMPT_NOTIFICATION_ID, notif)
+    }
+
+    private fun dismissPromptNotification() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        nm.cancel(PROMPT_NOTIFICATION_ID)
     }
 
     companion object {
@@ -475,6 +585,8 @@ class PamGattService : Service() {
         private const val CHANNEL_PROMPT = "pam_watch_prompt"
         private const val NOTIFICATION_ID = 1001
         private const val PROMPT_NOTIFICATION_ID = 1002
+        private const val DEFAULT_MTU = 23
+        const val MANUFACTURER_ID_PAM_WATCH = 0xFFFF
 
         const val ACTION_STOP = "dev.pamwatch.ACTION_STOP"
         const val ACTION_APPROVE = "dev.pamwatch.ACTION_APPROVE"

@@ -72,7 +72,7 @@ pubkey_spki_b64 = "AAAA"
 fingerprint = "123456"
 "#;
         let cfg: UserWatchConfig = toml::from_str(raw).unwrap();
-        assert_eq!(cfg.ble_connect_timeout_ms, 3000);
+        assert_eq!(cfg.ble_connect_timeout_ms, 5000);
         assert_eq!(cfg.confirm_timeout_secs, 15);
         assert_eq!(cfg.device_address, "AA:BB:CC:DD:EE:FF");
     }
