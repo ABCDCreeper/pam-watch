@@ -30,7 +30,7 @@
 在 Pixel Watch 3 上开启「开发者选项 → 无线调试」，通过 ADB 连接并安装：
 ```bash
 adb connect <手表IP>:<调试端口>
-adb install -r watch-app/app/build/outputs/apk/debug/app-debug.apk
+adb install -r watch-app/app/build/outputs/apk/release/app-release.apk
 ```
 打开手表上的 **PAM Watch**：
 1. 点击 **「启动 BLE 服务」**，授予蓝牙与通知权限。

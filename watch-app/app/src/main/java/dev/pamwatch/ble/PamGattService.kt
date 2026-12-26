@@ -80,9 +80,11 @@ class PamGattService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        // Pre-create hardware keypair on startup when unlocked so PUBKEY reads are instant.
-        runCatching { WatchKeyManager.ensureKeyPair() }
-            .onFailure { Log.w(TAG, "Keypair init deferred: ${it.message}") }
+        // Pre-create hardware keypair off the main thread so startup stays responsive.
+        Thread({
+            runCatching { WatchKeyManager.ensureKeyPair() }
+                .onFailure { Log.w(TAG, "Keypair init deferred: ${it.message}") }
+        }, "pam-watch-key-init").start()
 
         startGattServer()
     }

@@ -13,6 +13,9 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -208,25 +211,25 @@ private fun AuthPromptScreen(
     onDeny: () -> Unit,
     onTimeout: () -> Unit,
 ) {
-    val totalMs = timeoutSecs * 1000L
-    var remainingMs by remember { mutableLongStateOf(totalMs) }
+    val totalMs = (timeoutSecs * 1000L).toInt()
+    val progressAnim = remember { Animatable(1f) }
+    var secondsLeft by remember { mutableLongStateOf(timeoutSecs) }
 
     LaunchedEffect(Unit) {
-        val start = System.currentTimeMillis()
-        while (true) {
-            val left = totalMs - (System.currentTimeMillis() - start)
-            if (left <= 0L) {
-                remainingMs = 0L
-                onTimeout()
-                break
-            }
-            remainingMs = left
-            delay(40L)
+        progressAnim.animateTo(
+            targetValue = 0f,
+            animationSpec = tween(durationMillis = totalMs, easing = LinearEasing),
+        )
+        onTimeout()
+    }
+
+    LaunchedEffect(Unit) {
+        while (secondsLeft > 0L) {
+            delay(1000L)
+            secondsLeft = (secondsLeft - 1L).coerceAtLeast(0L)
         }
     }
 
-    val progress = (remainingMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
-    val secondsLeft = ((remainingMs + 999L) / 1000L).coerceAtLeast(0L)
     val ringColor by animateColorAsState(
         targetValue = if (secondsLeft <= 5L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
         label = "countdown_color",
@@ -256,7 +259,7 @@ private fun AuthPromptScreen(
         contentAlignment = Alignment.Center,
     ) {
         CircularProgressIndicator(
-            progress = { progress },
+            progress = { progressAnim.value },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(3.dp),

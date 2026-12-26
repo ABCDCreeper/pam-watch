@@ -68,6 +68,8 @@ import dev.pamwatch.ble.PamGattService
 import dev.pamwatch.crypto.WatchKeyManager
 import dev.pamwatch.ui.theme.PamIcons
 import dev.pamwatch.ui.theme.PamWatchTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -110,7 +112,9 @@ private fun MainScreen() {
     }
 
     LaunchedEffect(Unit) {
-        fingerprint = runCatching { WatchKeyManager.getFingerprint() }.getOrElse { "ERRKEY" }
+        fingerprint = withContext(Dispatchers.IO) {
+            runCatching { WatchKeyManager.getFingerprint() }.getOrElse { "ERRKEY" }
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
