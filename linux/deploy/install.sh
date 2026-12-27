@@ -24,6 +24,7 @@ install -dm755 /etc/pam-watch
 
 systemctl daemon-reload
 systemctl enable --now pam-watchd.service
+systemctl restart pam-watchd.service
 
 cat <<'EOF'
 
