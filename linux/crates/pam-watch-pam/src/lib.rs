@@ -164,11 +164,7 @@ fn authenticate_inner(pamh: *mut PamHandle) -> c_int {
     };
     bytes.push(b'\n');
 
-    pam_send_msg(
-        pamh,
-        PAM_TEXT_INFO,
-        "Waiting for Pixel Watch confirmation (tap or double-pinch)...",
-    );
+    pam_send_msg(pamh, PAM_TEXT_INFO, "Waiting for watch confirmation...");
 
     if stream.write_all(&bytes).is_err() || stream.flush().is_err() {
         return PAM_AUTHINFO_UNAVAIL;
@@ -182,16 +178,17 @@ fn authenticate_inner(pamh: *mut PamHandle) -> c_int {
     match serde_json::from_str::<DaemonReply>(&line) {
         Ok(reply) => {
             match &reply {
+                DaemonReply::Approved => pam_send_msg(pamh, PAM_TEXT_INFO, "Confirmed"),
                 DaemonReply::Locked => pam_send_msg(
                     pamh,
                     PAM_ERROR_MSG,
-                    "Pixel Watch is locked; unlock watch or enter password.",
+                    "Watch is locked; unlock watch or enter password.",
                 ),
                 DaemonReply::Denied => {
-                    pam_send_msg(pamh, PAM_ERROR_MSG, "Pixel Watch request denied.")
+                    pam_send_msg(pamh, PAM_ERROR_MSG, "Watch request denied.")
                 }
                 DaemonReply::Timeout => {
-                    pam_send_msg(pamh, PAM_ERROR_MSG, "Pixel Watch confirmation timed out.")
+                    pam_send_msg(pamh, PAM_ERROR_MSG, "Watch confirmation timed out.")
                 }
                 _ => {}
             }
