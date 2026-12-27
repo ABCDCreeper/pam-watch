@@ -121,6 +121,18 @@ auth       sufficient   pam_watch.so
 ```
 > 注意：GNOME 首次开机登录时，`pam_gnome_keyring.so` 需要用户密码自动解锁钥匙环；如果首次开机用手表免密登录，进入桌面后钥匙环会提示输入一次密码（锁屏解锁不受影响）。
 
+> **开机首次登录自动解锁 GNOME 钥匙串（可选，TPM2 硬件密封）**：
+> 如果本机有 TPM 2.0（`/dev/tpmrm0`），可运行一次：
+> ```bash
+> sudo pam-watch-ctl seal-keyring
+> ```
+> 该命令使用 `systemd-creds --with-key=tpm2` 把登录/钥匙串密码加密封存到 `/etc/pam-watch/<用户名>.keyring.cred`（权限 `0600`，磁盘无明文）。仅当 **root 调用的登录服务**（如 `gdm-password`）且**手表硬件签名验证通过**后，`pam-watchd` 才会解封并交给 `pam_watch.so` 写入 `PAM_AUTHTOK`，返回 `PAM_IGNORE` 让 `pam_unix try_first_pass` 与 `pam_gnome_keyring` / `pam_oo7` 无感解锁钥匙串；`sudo` / `polkit-1` 不会触发解封。
+>
+> 如需停用并删除密文：
+> ```bash
+> sudo pam-watch-ctl remove-keyring
+> ```
+
 ### 5. 回滚方式
 如果随时想停用手表认证：
 - 移除 `/etc/pam.d/{sudo,polkit-1,gdm-password}` 中添加的 `pam_watch.so` 行，或

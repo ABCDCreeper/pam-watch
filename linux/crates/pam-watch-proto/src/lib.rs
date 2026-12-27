@@ -80,12 +80,28 @@ pub enum DaemonRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonReply {
-    Approved,
+    Approved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keyring_secret: Option<String>,
+    },
     Denied,
     Locked,
     Timeout,
     Unavailable { reason: String },
     Pong,
+}
+
+/// Returns the `systemd-creds` credential name used for a user's TPM2-sealed keyring password.
+pub fn keyring_cred_name(user: &str) -> String {
+    format!("pam-watch-keyring-{user}")
+}
+
+/// Returns true for desktop/login PAM services that should unlock the login keyring.
+pub fn is_login_service(service: &str) -> bool {
+    matches!(
+        service,
+        "gdm-password" | "sddm" | "login" | "lightdm" | "greetd" | "system-local-login"
+    )
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -328,5 +344,41 @@ mod tests {
         let reply_back: DaemonReply =
             serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
         assert_eq!(reply, reply_back);
+
+        let approved_plain = DaemonReply::Approved {
+            keyring_secret: None,
+        };
+        let approved_plain_json = serde_json::to_string(&approved_plain).unwrap();
+        assert!(!approved_plain_json.contains("keyring_secret"));
+        let approved_plain_back: DaemonReply =
+            serde_json::from_str(&approved_plain_json).unwrap();
+        assert_eq!(approved_plain, approved_plain_back);
+
+        let approved_with_secret = DaemonReply::Approved {
+            keyring_secret: Some("s3cr3t".to_string()),
+        };
+        let approved_secret_json = serde_json::to_string(&approved_with_secret).unwrap();
+        assert!(approved_secret_json.contains("keyring_secret"));
+        let approved_secret_back: DaemonReply =
+            serde_json::from_str(&approved_secret_json).unwrap();
+        assert_eq!(approved_with_secret, approved_secret_back);
+
+        // Ensure legacy {"status":"approved"} without keyring_secret deserializes cleanly.
+        let legacy: DaemonReply = serde_json::from_str(r#"{"status":"approved"}"#).unwrap();
+        assert_eq!(legacy, approved_plain);
+    }
+
+    #[test]
+    fn login_service_and_cred_name_helpers() {
+        assert!(is_login_service("gdm-password"));
+        assert!(is_login_service("sddm"));
+        assert!(is_login_service("login"));
+        assert!(is_login_service("lightdm"));
+        assert!(is_login_service("greetd"));
+        assert!(is_login_service("system-local-login"));
+        assert!(!is_login_service("sudo"));
+        assert!(!is_login_service("polkit-1"));
+        assert!(!is_login_service("sshd"));
+        assert_eq!(keyring_cred_name("creeper"), "pam-watch-keyring-creeper");
     }
 }

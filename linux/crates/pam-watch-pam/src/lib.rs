@@ -9,11 +9,13 @@ use std::time::Duration;
 
 const PAM_SUCCESS: c_int = 0;
 const PAM_SERVICE: c_int = 1;
-const PAM_CONV: c_int = 5;
 const PAM_ERROR_MSG: c_int = 3;
 const PAM_TEXT_INFO: c_int = 4;
+const PAM_CONV: c_int = 5;
+const PAM_AUTHTOK: c_int = 6;
 const PAM_AUTH_ERR: c_int = 7;
 const PAM_AUTHINFO_UNAVAIL: c_int = 9;
+const PAM_IGNORE: c_int = 25;
 
 #[repr(C)]
 pub struct PamHandle {
@@ -57,6 +59,7 @@ extern "C" {
         item_type: c_int,
         item: *mut *const c_void,
     ) -> c_int;
+    fn pam_set_item(pamh: *mut PamHandle, item_type: c_int, item: *const c_void) -> c_int;
 }
 
 fn cstr_to_string(ptr: *const c_char) -> Option<String> {
@@ -115,9 +118,15 @@ fn get_hostname() -> String {
     "archlinux".to_owned()
 }
 
+fn zero_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+}
+
 fn map_reply(reply: &DaemonReply) -> c_int {
     match reply {
-        DaemonReply::Approved => PAM_SUCCESS,
+        DaemonReply::Approved { .. } => PAM_SUCCESS,
         DaemonReply::Denied | DaemonReply::Locked => PAM_AUTH_ERR,
         DaemonReply::Timeout | DaemonReply::Unavailable { .. } | DaemonReply::Pong => {
             PAM_AUTHINFO_UNAVAIL
@@ -176,24 +185,48 @@ fn authenticate_inner(pamh: *mut PamHandle) -> c_int {
     }
 
     match serde_json::from_str::<DaemonReply>(&line) {
-        Ok(reply) => {
-            match &reply {
-                DaemonReply::Approved => pam_send_msg(pamh, PAM_TEXT_INFO, "Confirmed"),
-                DaemonReply::Locked => pam_send_msg(
+        Ok(reply) => match reply {
+            DaemonReply::Approved { keyring_secret } => {
+                pam_send_msg(pamh, PAM_TEXT_INFO, "Confirmed");
+                if let Some(mut secret) = keyring_secret {
+                    let rc = match CString::new(secret.as_bytes()) {
+                        Ok(c_secret) => {
+                            let set_rc = unsafe {
+                                pam_set_item(pamh, PAM_AUTHTOK, c_secret.as_ptr() as *const c_void)
+                            };
+                            let mut raw = c_secret.into_bytes_with_nul();
+                            zero_bytes(&mut raw);
+                            set_rc
+                        }
+                        Err(_) => PAM_AUTH_ERR,
+                    };
+                    unsafe { zero_bytes(secret.as_bytes_mut()) };
+                    if rc == PAM_SUCCESS {
+                        // Return PAM_IGNORE so `sufficient` does not short-circuit before
+                        // pam_unix (try_first_pass), pam_gnome_keyring, and pam_oo7 run.
+                        return PAM_IGNORE;
+                    }
+                }
+                PAM_SUCCESS
+            }
+            DaemonReply::Locked => {
+                pam_send_msg(
                     pamh,
                     PAM_ERROR_MSG,
                     "Watch is locked; unlock watch or enter password.",
-                ),
-                DaemonReply::Denied => {
-                    pam_send_msg(pamh, PAM_ERROR_MSG, "Watch request denied.")
-                }
-                DaemonReply::Timeout => {
-                    pam_send_msg(pamh, PAM_ERROR_MSG, "Watch confirmation timed out.")
-                }
-                _ => {}
+                );
+                map_reply(&reply)
             }
-            map_reply(&reply)
-        }
+            DaemonReply::Denied => {
+                pam_send_msg(pamh, PAM_ERROR_MSG, "Watch request denied.");
+                map_reply(&reply)
+            }
+            DaemonReply::Timeout => {
+                pam_send_msg(pamh, PAM_ERROR_MSG, "Watch confirmation timed out.");
+                map_reply(&reply)
+            }
+            other => map_reply(&other),
+        },
         Err(_) => PAM_AUTHINFO_UNAVAIL,
     }
 }
@@ -224,7 +257,18 @@ mod tests {
 
     #[test]
     fn maps_daemon_replies_to_pam_codes() {
-        assert_eq!(map_reply(&DaemonReply::Approved), PAM_SUCCESS);
+        assert_eq!(
+            map_reply(&DaemonReply::Approved {
+                keyring_secret: None
+            }),
+            PAM_SUCCESS
+        );
+        assert_eq!(
+            map_reply(&DaemonReply::Approved {
+                keyring_secret: Some("secret".to_string())
+            }),
+            PAM_SUCCESS
+        );
         assert_eq!(map_reply(&DaemonReply::Denied), PAM_AUTH_ERR);
         assert_eq!(map_reply(&DaemonReply::Locked), PAM_AUTH_ERR);
         assert_eq!(map_reply(&DaemonReply::Timeout), PAM_AUTHINFO_UNAVAIL);

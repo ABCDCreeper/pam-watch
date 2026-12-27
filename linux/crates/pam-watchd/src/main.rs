@@ -3,8 +3,8 @@ mod config;
 
 use anyhow::{Context, Result};
 use pam_watch_proto::{
-    hex_encode, verify_signature, Challenge, DaemonReply, DaemonRequest, WatchStatus,
-    DEFAULT_CONFIG_DIR, DEFAULT_SOCKET_PATH, PROTOCOL_VERSION,
+    hex_encode, is_login_service, keyring_cred_name, verify_signature, Challenge, DaemonReply,
+    DaemonRequest, WatchStatus, DEFAULT_CONFIG_DIR, DEFAULT_SOCKET_PATH, PROTOCOL_VERSION,
 };
 use rand::RngCore;
 use std::env;
@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::process::Command;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -68,7 +69,65 @@ fn prepare_socket(socket_path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-async fn handle_auth(config_dir: &Path, user: String, service: String, host: String) -> DaemonReply {
+async fn unseal_keyring_secret(config_dir: &Path, user: &str) -> Option<String> {
+    let cred_path = match config::user_keyring_cred_path(config_dir, user) {
+        Ok(p) => p,
+        Err(err) => {
+            warn!(%user, "invalid keyring credential path: {err}");
+            return None;
+        }
+    };
+    if !cred_path.exists() {
+        return None;
+    }
+    let cred_name = keyring_cred_name(user);
+    let output = match Command::new("systemd-creds")
+        .args([
+            "decrypt",
+            "--name",
+            &cred_name,
+            "--newline=no",
+        ])
+        .arg(&cred_path)
+        .arg("-")
+        .output()
+        .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            warn!(%user, "failed to invoke systemd-creds decrypt: {err}");
+            return None;
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        warn!(%user, status = ?output.status, stderr = %stderr.trim(), "TPM2 keyring unseal failed");
+        return None;
+    }
+    let mut bytes = output.stdout;
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    match String::from_utf8(bytes) {
+        Ok(secret) if !secret.is_empty() => Some(secret),
+        Ok(_) => {
+            warn!(%user, "TPM2 keyring secret was empty");
+            None
+        }
+        Err(_) => {
+            warn!(%user, "TPM2 keyring secret was not valid UTF-8");
+            None
+        }
+    }
+}
+
+async fn handle_auth(
+    config_dir: &Path,
+    peer_uid: u32,
+    user: String,
+    service: String,
+    host: String,
+) -> DaemonReply {
     let cfg = match config::load_user_config(config_dir, &user) {
         Ok(c) => c,
         Err(err) => {
@@ -130,8 +189,17 @@ async fn handle_auth(config_dir: &Path, user: String, service: String, host: Str
             };
             match verify_signature(&spki_der, &challenge, sig, unix_now()) {
                 Ok(()) => {
-                    info!(%user, id = %challenge.id, service = %challenge.service, "watch auth approved");
-                    DaemonReply::Approved
+                    let keyring_secret = if peer_uid == 0 && is_login_service(&challenge.service) {
+                        let unsealed = unseal_keyring_secret(config_dir, &user).await;
+                        if unsealed.is_some() {
+                            info!(%user, service = %challenge.service, "TPM2 keyring secret unsealed for login");
+                        }
+                        unsealed
+                    } else {
+                        None
+                    };
+                    info!(%user, id = %challenge.id, service = %challenge.service, peer_uid, "watch auth approved");
+                    DaemonReply::Approved { keyring_secret }
                 }
                 Err(err) => {
                     warn!(%user, id = %challenge.id, "signature verification failed: {err}");
@@ -163,6 +231,7 @@ async fn handle_auth(config_dir: &Path, user: String, service: String, host: Str
 }
 
 async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
+    let peer_uid = stream.peer_cred().map(|c| c.uid()).unwrap_or(u32::MAX);
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
@@ -176,7 +245,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             user,
             service,
             host,
-        }) => handle_auth(&state.config_dir, user, service, host).await,
+        }) => handle_auth(&state.config_dir, peer_uid, user, service, host).await,
         Err(err) => DaemonReply::Unavailable {
             reason: format!("malformed request: {err}"),
         },

@@ -51,6 +51,11 @@ pub fn user_config_path(config_dir: &Path, user: &str) -> Result<PathBuf> {
     Ok(config_dir.join(format!("{user}.toml")))
 }
 
+pub fn user_keyring_cred_path(config_dir: &Path, user: &str) -> Result<PathBuf> {
+    validate_username(user)?;
+    Ok(config_dir.join(format!("{user}.keyring.cred")))
+}
+
 pub fn load_user_config(config_dir: &Path, user: &str) -> Result<UserWatchConfig> {
     let path = user_config_path(config_dir, user)?;
     let raw = fs::read_to_string(&path)

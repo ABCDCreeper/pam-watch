@@ -5,7 +5,7 @@ use bluer::{AdapterEvent, DiscoveryFilter, DiscoveryTransport, Session};
 use clap::{Parser, Subcommand};
 use futures::{pin_mut, StreamExt};
 use pam_watch_proto::{
-    pubkey_fingerprint, DaemonReply, DaemonRequest, CHAR_PUBKEY_UUID,
+    keyring_cred_name, pubkey_fingerprint, DaemonReply, DaemonRequest, CHAR_PUBKEY_UUID,
     DEFAULT_BLE_CONNECT_TIMEOUT_MS, DEFAULT_CONFIG_DIR, DEFAULT_CONFIRM_TIMEOUT_SECS,
     DEFAULT_SOCKET_PATH, SERVICE_UUID,
 };
@@ -15,7 +15,9 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::ptr;
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
 
@@ -45,6 +47,16 @@ enum Commands {
         user: Option<String>,
         #[arg(long, default_value = "sudo")]
         service: String,
+    },
+    /// Seal the user's Linux/keyring password with TPM2 so first-boot watch login unlocks the keyring.
+    SealKeyring {
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Remove the TPM2-sealed keyring password for the user.
+    RemoveKeyring {
+        #[arg(long)]
+        user: Option<String>,
     },
     /// Ping pam-watchd and list paired users.
     Status,
@@ -238,6 +250,163 @@ async fn cmd_pair(config_dir: PathBuf, user: String, scan_secs: u64) -> Result<(
     Ok(())
 }
 
+fn zero_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+}
+
+struct TermiosGuard {
+    fd: libc::c_int,
+    orig: libc::termios,
+}
+
+impl Drop for TermiosGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+        }
+    }
+}
+
+fn read_password(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+
+    let fd = libc::STDIN_FILENO;
+    let is_tty = unsafe { libc::isatty(fd) } == 1;
+    let _guard = if is_tty {
+        let mut orig = unsafe { std::mem::zeroed::<libc::termios>() };
+        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+            return Err(anyhow!("failed to read terminal attributes"));
+        }
+        let mut no_echo = orig;
+        no_echo.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+            return Err(anyhow!("failed to disable terminal echo"));
+        }
+        Some(TermiosGuard { fd, orig })
+    } else {
+        None
+    };
+
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    if is_tty {
+        println!();
+    }
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+    unsafe { zero_bytes(line.as_bytes_mut()) };
+    Ok(trimmed)
+}
+
+fn validate_username(user: &str) -> Result<()> {
+    if user.is_empty()
+        || user.len() > 64
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        || user.contains("..")
+    {
+        return Err(anyhow!("invalid username: {user:?}"));
+    }
+    Ok(())
+}
+
+fn cmd_seal_keyring(config_dir: &Path, user: String) -> Result<()> {
+    validate_username(&user)?;
+    if !Path::new("/dev/tpmrm0").exists() {
+        return Err(anyhow!("未检测到 TPM 2.0 设备 (/dev/tpmrm0)"));
+    }
+    if Command::new("systemd-creds").arg("--version").output().is_err() {
+        return Err(anyhow!("未找到 systemd-creds 命令"));
+    }
+
+    let mut pw1 = read_password(&format!("请输入用户 {user} 的登录/钥匙串密码: "))?;
+    if pw1.is_empty() {
+        return Err(anyhow!("密码不能为空"));
+    }
+    let mut pw2 = read_password("请再次输入以确认: ")?;
+    if pw1 != pw2 {
+        unsafe {
+            zero_bytes(pw1.as_bytes_mut());
+            zero_bytes(pw2.as_bytes_mut());
+        }
+        return Err(anyhow!("两次输入的密码不一致"));
+    }
+    unsafe { zero_bytes(pw2.as_bytes_mut()) };
+
+    fs::create_dir_all(config_dir)
+        .with_context(|| format!("failed to create {} (try sudo)", config_dir.display()))?;
+    let _ = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o755));
+
+    let cred_path = config_dir.join(format!("{user}.keyring.cred"));
+    let cred_name = keyring_cred_name(&user);
+
+    let mut child = Command::new("systemd-creds")
+        .args([
+            "encrypt",
+            "--with-key=tpm2",
+            "--tpm2-pcrs=",
+            "--name",
+            &cred_name,
+            "-",
+        ])
+        .arg(&cred_path)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to run systemd-creds encrypt")?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(pw1.as_bytes())?;
+        stdin.flush()?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        unsafe { zero_bytes(pw1.as_bytes_mut()) };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("TPM2 加密封存失败: {}", stderr.trim()));
+    }
+    fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to chmod 600 {}", cred_path.display()))?;
+
+    // Immediately verify round-trip TPM2 decryption before declaring success.
+    let verify = Command::new("systemd-creds")
+        .args(["decrypt", "--name", &cred_name, "--newline=no"])
+        .arg(&cred_path)
+        .arg("-")
+        .output()
+        .context("failed to verify TPM2 decryption")?;
+    let mut decrypted = verify.stdout;
+    let ok = verify.status.success() && decrypted.as_slice() == pw1.as_bytes();
+    zero_bytes(&mut decrypted);
+    unsafe { zero_bytes(pw1.as_bytes_mut()) };
+
+    if !ok {
+        let _ = fs::remove_file(&cred_path);
+        return Err(anyhow!("TPM2 解密校验失败，已清理密文文件"));
+    }
+
+    println!("已使用 TPM2 硬件封存并校验成功: {}", cred_path.display());
+    println!("权限已设为 0600（仅 root 可读），磁盘无明文密码。");
+    println!("以后开机首次登录用手表批准时，pam-watchd 将自动解封并解锁 GNOME 钥匙串。");
+    Ok(())
+}
+
+fn cmd_remove_keyring(config_dir: &Path, user: String) -> Result<()> {
+    validate_username(&user)?;
+    let cred_path = config_dir.join(format!("{user}.keyring.cred"));
+    if cred_path.exists() {
+        fs::remove_file(&cred_path)
+            .with_context(|| format!("failed to remove {} (try sudo)", cred_path.display()))?;
+        println!("已删除 TPM2 钥匙串密文: {}", cred_path.display());
+    } else {
+        println!("未找到 {}，无需删除。", cred_path.display());
+    }
+    Ok(())
+}
+
 fn cmd_status(socket: &PathBuf, config_dir: &PathBuf) -> Result<()> {
     match send_daemon_request(socket, &DaemonRequest::Ping) {
         Ok(DaemonReply::Pong) => println!("pam-watchd: 运行中 ({})", socket.display()),
@@ -253,7 +422,13 @@ fn cmd_status(socket: &PathBuf, config_dir: &PathBuf) -> Result<()> {
                 let path = entry.path();
                 if path.extension().and_then(|s| s.to_str()) == Some("toml") {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        println!("  - {stem}");
+                        let cred = config_dir.join(format!("{stem}.keyring.cred"));
+                        let kr = if cred.exists() {
+                            "TPM2 keyring: enabled"
+                        } else {
+                            "TPM2 keyring: not configured"
+                        };
+                        println!("  - {stem} ({kr})");
                         count += 1;
                     }
                 }
@@ -286,8 +461,19 @@ async fn main() -> Result<()> {
                     host,
                 },
             )?;
-            println!("结果: {reply:?}");
+            match reply {
+                DaemonReply::Approved {
+                    keyring_secret: Some(_),
+                } => println!("结果: Approved (keyring_secret: <redacted>)"),
+                other => println!("结果: {other:?}"),
+            }
             Ok(())
+        }
+        Commands::SealKeyring { user } => {
+            cmd_seal_keyring(&cli.config_dir, user.unwrap_or_else(default_user))
+        }
+        Commands::RemoveKeyring { user } => {
+            cmd_remove_keyring(&cli.config_dir, user.unwrap_or_else(default_user))
         }
         Commands::Status => cmd_status(&cli.socket, &cli.config_dir),
     }

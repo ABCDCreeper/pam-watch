@@ -764,6 +764,7 @@ dependencies = [
  "bluer",
  "clap",
  "futures",
+ "libc",
  "pam-watch-proto",
  "serde",
  "serde_json",
